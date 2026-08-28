@@ -1,0 +1,7 @@
+.env
+bot.log
+__pycache__/
+*.pyc
+.vscode/
+*.pid
+.DS_Store

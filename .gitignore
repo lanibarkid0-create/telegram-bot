@@ -1,7 +1,12 @@
 .env
+.env.local
 bot.log
 __pycache__/
 *.pyc
+*.pyo
 .vscode/
+.continue/
+.venv/
 *.pid
 .DS_Store
+*.tmp

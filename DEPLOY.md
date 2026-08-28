@@ -39,6 +39,11 @@ git push -u origin main
   - `WEBHOOK_URL` = (lihat di URL Render, mis. `https://telegram-bot-xxxx.onrender.com`)
 - Klik **Create Web Service**
 
+> **Catatan Ollama:** Render tidak menjalankan Ollama secara otomatis. Untuk deployment,
+> sediakan Ollama pada server yang dapat diakses bot lalu tambahkan `OLLAMA_URL` dan
+> `OLLAMA_MODEL` pada environment variables. Jangan gunakan `127.0.0.1` kecuali Ollama
+> berjalan pada mesin yang sama dengan bot.
+
 ### 4. Selesai
 Tunggu build selesai (~2-3 menit). Bot akan online 24/7.
 
@@ -49,8 +54,14 @@ Tunggu build selesai (~2-3 menit). Bot akan online 24/7.
 
 ## Test lokal (PC nyala)
 ```bash
+# Install dan jalankan Ollama, lalu unduh model sekali saja
+ollama pull qwen2.5-coder:3b
+ollama serve
+
 # default mode = polling (lokal)
 python3 ~/telegram-bot/bot.py
 
 # atau test mode webhook lokal (butuh ngrok/cloudflared untuk expose URL)
 ```
+
+Model dapat diganti tanpa mengubah kode, misalnya dengan `OLLAMA_MODEL=qwen2.5-coder:7b`.

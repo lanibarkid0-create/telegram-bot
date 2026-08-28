@@ -1,6 +1,12 @@
 import os
+import io
 import logging
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
+import yfinance as yf
+import pandas as pd
+import pandas_ta as ta
+import mplfinance as mpf
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -13,8 +19,8 @@ from telegram.ext import (
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 PORT = int(os.getenv("PORT", "10000"))
-WEBHOOK_URL = os.getenv("WEBHOOK_URL")  # e.g. https://your-app.onrender.com
-MODE = os.getenv("MODE", "polling")  # "polling" (lokal) atau "webhook" (Render)
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")
+MODE = os.getenv("MODE", "polling")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -23,35 +29,325 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def to_yf_symbol(symbol: str) -> str:
+    """Normalisasi simbol ke format Yahoo Finance (gratis)."""
+    s = symbol.upper().strip()
+    crypto_map = {
+        "BTC": "BTC-USD", "ETH": "ETH-USD", "SOL": "SOL-USD",
+        "BNB": "BNB-USD", "XRP": "XRP-USD", "ADA": "ADA-USD",
+        "DOGE": "DOGE-USD", "MATIC": "MATIC-USD", "DOT": "DOT-USD",
+    }
+    forex_map = {
+        "EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X", "USDJPY": "USDJPY=X",
+        "AUDUSD": "AUDUSD=X", "USDCAD": "USDCAD=X", "XAUUSD": "GC=F",
+        "XAGUSD": "SI=F",
+    }
+    if s in crypto_map:
+        return crypto_map[s]
+    if s in forex_map:
+        return forex_map[s]
+    if s.endswith("-USD") or "=X" in s or "=F" in s:
+        return s
+    return s
+
+
+def detect_market(symbol: str) -> str:
+    s = symbol.upper()
+    if any(c in s for c in ["USD", "BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE"]):
+        if "-USD" in s or s in ["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "MATIC", "DOT"]:
+            return "crypto"
+        if "=X" in s or s.endswith("USD"):
+            return "forex"
+    return "stock"
+
+
+async def fetch_data(symbol: str, period: str = "3mo", interval: str = "1d"):
+    """Ambil data dari Yahoo Finance (gratis, no API key)."""
+    yf_sym = to_yf_symbol(symbol)
+    ticker = yf.Ticker(yf_sym)
+    df = ticker.history(period=period, interval=interval, auto_adjust=True)
+    if df.empty:
+        raise ValueError(f"Tidak ada data untuk {symbol} ({yf_sym})")
+    return df, yf_sym
+
+
+def calculate_indicators(df: pd.DataFrame) -> dict:
+    """Hitung indikator teknikal populer (gratis via pandas-ta)."""
+    ind = {}
+    close = df["Close"]
+
+    ind["rsi14"] = float(ta.rsi(close, length=14).iloc[-1])
+    macd = ta.macd(close, fast=12, slow=26, signal=9)
+    ind["macd"] = float(macd["MACD_12_26_9"].iloc[-1])
+    ind["macd_signal"] = float(macd["MACDs_12_26_9"].iloc[-1])
+    ind["macd_hist"] = float(macd["MACDh_12_26_9"].iloc[-1])
+
+    ind["sma20"] = float(ta.sma(close, length=20).iloc[-1])
+    ind["sma50"] = float(ta.sma(close, length=50).iloc[-1])
+    ind["sma200"] = float(ta.sma(close, length=200).iloc[-1]) if len(df) >= 200 else None
+
+    bb = ta.bbands(close, length=20, std=2)
+    ind["bb_upper"] = float(bb["BBU_20_2.0"].iloc[-1])
+    ind["bb_middle"] = float(bb["BBM_20_2.0"].iloc[-1])
+    ind["bb_lower"] = float(bb["BBL_20_2.0"].iloc[-1])
+
+    stoch = ta.stoch(df["High"], df["Low"], close)
+    ind["stoch_k"] = float(stoch["STOCHk_14_3_3"].iloc[-1])
+    ind["stoch_d"] = float(stoch["STOCHd_14_3_3"].iloc[-1])
+
+    ind["atr14"] = float(ta.atr(df["High"], df["Low"], close, length=14).iloc[-1])
+    ind["adx14"] = float(ta.adx(df["High"], df["Low"], close, length=14)["ADX_14"].iloc[-1])
+
+    return ind
+
+
+def make_recommendation(df: pd.DataFrame, ind: dict) -> tuple[str, int, list[str]]:
+    """
+    Sinyal sederhana: jumlah score dari beberapa indikator.
+    Return: (label, score, reasons)
+    score: -10 s/d +10, positif = bullish
+    """
+    score = 0
+    reasons = []
+
+    rsi = ind["rsi14"]
+    if rsi < 30:
+        score += 2; reasons.append(f"RSI {rsi:.1f} oversold (bullish)")
+    elif rsi > 70:
+        score -= 2; reasons.append(f"RSI {rsi:.1f} overbought (bearish)")
+    else:
+        reasons.append(f"RSI {rsi:.1f} netral")
+
+    if ind["macd_hist"] > 0:
+        score += 1; reasons.append("MACD histogram positif (bullish)")
+    else:
+        score -= 1; reasons.append("MACD histogram negatif (bearish)")
+
+    close = float(df["Close"].iloc[-1])
+    if close > ind["sma20"] > ind["sma50"]:
+        score += 2; reasons.append("Harga > SMA20 > SMA50 (uptrend)")
+    elif close < ind["sma20"] < ind["sma50"]:
+        score -= 2; reasons.append("Harga < SMA20 < SMA50 (downtrend)")
+    else:
+        reasons.append("MA campur (netral)")
+
+    if ind["sma200"] is not None:
+        if close > ind["sma200"]:
+            score += 1; reasons.append("Di atas SMA200 (bullish jangka panjang)")
+        else:
+            score -= 1; reasons.append("Di bawah SMA200 (bearish jangka panjang)")
+
+    if close > ind["bb_upper"]:
+        score -= 1; reasons.append("Harga tembus BB upper (jenuh beli)")
+    elif close < ind["bb_lower"]:
+        score += 1; reasons.append("Harga tembus BB lower (jenuh jual)")
+
+    if ind["stoch_k"] < 20 and ind["stoch_k"] > ind["stoch_d"]:
+        score += 1; reasons.append("Stochastic oversold & cross naik")
+    elif ind["stoch_k"] > 80 and ind["stoch_k"] < ind["stoch_d"]:
+        score -= 1; reasons.append("Stochastic overbought & cross turun")
+
+    if ind["adx14"] > 25:
+        reasons.append(f"ADX {ind['adx14']:.0f} (tren kuat)")
+
+    if score >= 4:
+        label = "STRONG BUY"
+    elif score >= 2:
+        label = "BUY"
+    elif score <= -4:
+        label = "STRONG SELL"
+    elif score <= -2:
+        label = "SELL"
+    else:
+        label = "HOLD / NETRAL"
+    return label, score, reasons
+
+
+def format_analysis(symbol: str, df: pd.DataFrame, ind: dict, label: str, score: int, reasons: list[str]) -> str:
+    close = float(df["Close"].iloc[-1])
+    prev = float(df["Close"].iloc[-2])
+    change = close - prev
+    change_pct = (change / prev) * 100
+    market = detect_market(symbol)
+    arrow = "🟢" if change >= 0 else "🔴"
+
+    lines = [
+        f"📊 *Analisa {symbol.upper()}* ({market})",
+        f"{arrow} *Harga*: {close:,.4f}",
+        f"   Change: {change:+,.4f} ({change_pct:+.2f}%)",
+        "",
+        "📈 *Indikator:*",
+        f"  • RSI(14):  {ind['rsi14']:.2f}",
+        f"  • MACD:     {ind['macd']:.4f} (signal {ind['macd_signal']:.4f})",
+        f"  • Stoch:    K={ind['stoch_k']:.1f}  D={ind['stoch_d']:.1f}",
+        f"  • SMA20:    {ind['sma20']:,.4f}",
+        f"  • SMA50:    {ind['sma50']:,.4f}",
+    ]
+    if ind.get("sma200"):
+        lines.append(f"  • SMA200:   {ind['sma200']:,.4f}")
+    lines += [
+        f"  • BB:       {ind['bb_lower']:,.4f} / {ind['bb_middle']:,.4f} / {ind['bb_upper']:,.4f}",
+        f"  • ATR(14):  {ind['atr14']:,.4f}",
+        f"  • ADX(14):  {ind['adx14']:.1f}",
+        "",
+        f"🎯 *Sinyal*: *{label}* (skor: {score:+d})",
+        "",
+        "📝 *Alasan*:",
+    ]
+    for r in reasons:
+        lines.append(f"  - {r}")
+    lines += [
+        "",
+        f"⏰ {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        "⚠️ Bukan saran finansial. DYOR.",
+    ]
+    return "\n".join(lines)
+
+
+def make_chart(df: pd.DataFrame, symbol: str) -> bytes:
+    """Render candlestick chart + MA20/MA50 + BB ke PNG (gratis via mplfinance)."""
+    df = df.tail(60).copy()
+    df.index = pd.to_datetime(df.index).tz_localize(None)
+
+    close = df["Close"]
+    sma20 = ta.sma(close, length=20)
+    sma50 = ta.sma(close, length=50)
+    bb = ta.bbands(close, length=20, std=2)
+
+    add_plots = [
+        mpf.make_addplot(sma20, color="orange", width=1.0, label="SMA20"),
+        mpf.make_addplot(sma50, color="blue", width=1.0, label="SMA50"),
+    ]
+    if bb is not None:
+        add_plots += [
+            mpf.make_addplot(bb["BBU_20_2.0"], color="gray", width=0.7, linestyle="--"),
+            mpf.make_addplot(bb["BBL_20_2.0"], color="gray", width=0.7, linestyle="--"),
+        ]
+
+    buf = io.BytesIO()
+    mc = mpf.make_marketcolors(up="g", down="r", edge="inherit", wick="inherit", volume="inherit")
+    style = mpf.make_mpf_style(marketcolors=mc, gridstyle="--", y_on_right=True)
+    mpf.plot(
+        df, type="candle", style=style, addplot=add_plots,
+        title=f"\n{symbol.upper()} - 60 candles",
+        ylabel="Price", volume=True, tight_layout=True,
+        savefig=dict(fname=buf, dpi=110, bbox_inches="tight"),
+    )
+    buf.seek(0)
+    return buf.getvalue()
+
+
+# ===== Handlers =====
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
     await update.message.reply_text(
-        f"Halo {user.first_name}!\n"
-        "Saya adalah bot echo. Kirim pesan apa saja dan saya akan membalasnya.\n\n"
+        "🤖 *Bot Analisa TradingView (gratis)*\n\n"
+        "Data: Yahoo Finance (no API key)\n"
+        "Indikator: pandas-ta\n"
+        "Chart: mplfinance\n\n"
         "Perintah:\n"
-        "/start - Pesan ini\n"
-        "/help - Bantuan\n"
-        "/id - Chat ID & User ID"
+        "• `/analyze BTC` - analisa crypto\n"
+        "• `/analyze AAPL` - analisa saham\n"
+        "• `/analyze EURUSD` - analisa forex\n"
+        "• `/analyze XAUUSD` - analisa gold\n"
+        "• `/chart ETH` - chart PNG\n"
+        "• `/symbols` - daftar simbol populer\n"
+        "• `/help` - bantuan",
+        parse_mode="Markdown",
     )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Kirim pesan apa saja, saya akan mengulangnya.\n"
-        "Gunakan /start, /help, atau /id."
+        "Cara pakai:\n"
+        "1. Ketik simbol: BTC, ETH, AAPL, TSLA, EURUSD, XAUUSD, dll\n"
+        "2. Atau pakai perintah:\n"
+        "   /analyze <SIMBOL> - sinyal + indikator lengkap\n"
+        "   /chart <SIMBOL> - chart candlestick + MA/BB\n"
+        "   /info <SIMBOL> - info dasar instrumen",
+        parse_mode="Markdown",
     )
 
 
-async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat = update.effective_chat
-    user = update.effective_user
+async def symbols_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        f"Chat ID: {chat.id}\nUser ID: {user.id}\nNama: {user.full_name}"
+        "📋 *Simbol Populer:*\n\n"
+        "*Crypto:*\nBTC, ETH, SOL, BNB, XRP, ADA, DOGE, MATIC, DOT\n\n"
+        "*Saham US:*\nAAPL, MSFT, GOOGL, AMZN, TSLA, NVDA, META, NFLX\n\n"
+        "*Forex:*\nEURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD\n\n"
+        "*Komoditas:*\nXAUUSD (Gold), XAGUSD (Silver)\n\n"
+        "Atau simbol Yahoo Finance lengkap: `GC=F`, `BTC-USD`, dll",
+        parse_mode="Markdown",
     )
 
 
-async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(f"Anda bilang: {update.message.text}")
+async def analyze_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Format: /analyze <SIMBOL>\nContoh: /analyze BTC")
+        return
+    symbol = context.args[0]
+    msg = await update.message.reply_text(f"⏳ Mengambil data {symbol.upper()}...")
+
+    try:
+        df, yf_sym = await fetch_data(symbol, period="3mo", interval="1d")
+        ind = calculate_indicators(df)
+        label, score, reasons = make_recommendation(df, ind)
+        text = format_analysis(symbol, df, ind, label, score, reasons)
+        await msg.edit_text(text, parse_mode="Markdown")
+    except Exception as e:
+        logger.exception("analyze error")
+        await msg.edit_text(f"❌ Gagal analisa {symbol}: {e}")
+
+
+async def chart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Format: /chart <SIMBOL>\nContoh: /chart BTC")
+        return
+    symbol = context.args[0]
+    msg = await update.message.reply_text(f"⏳ Render chart {symbol.upper()}...")
+
+    try:
+        df, yf_sym = await fetch_data(symbol, period="3mo", interval="1d")
+        png = make_chart(df, symbol)
+        await msg.delete()
+        await update.message.reply_photo(
+            photo=png,
+            caption=f"📈 Chart {symbol.upper()} (60 candle terakhir) - via Yahoo Finance",
+        )
+    except Exception as e:
+        logger.exception("chart error")
+        await msg.edit_text(f"❌ Gagal render chart {symbol}: {e}")
+
+
+async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Format: /info <SIMBOL>")
+        return
+    symbol = context.args[0].upper()
+    try:
+        yf_sym = to_yf_symbol(symbol)
+        info = yf.Ticker(yf_sym).info or {}
+        name = info.get("longName") or info.get("shortName") or symbol
+        text = (
+            f"ℹ️ *{name}*\n"
+            f"Symbol: `{yf_sym}`\n"
+            f"Market: {info.get('market', '?')}\n"
+            f"Currency: {info.get('currency', '?')}\n"
+            f"Exchange: {info.get('exchange', '?')}\n"
+        )
+        await update.message.reply_text(text, parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Gagal ambil info {symbol}: {e}")
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto: kalau user kirim teks yang mirip simbol, langsung analisa."""
+    text = update.message.text.strip().upper()
+    if not text or text.startswith("/"):
+        return
+    if len(text) > 15 or " " in text:
+        return
+    context.args = [text]
+    await analyze_cmd(update, context)
 
 
 def main() -> None:
@@ -61,21 +357,22 @@ def main() -> None:
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("id", id_cmd))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, echo))
+    app.add_handler(CommandHandler("symbols", symbols_cmd))
+    app.add_handler(CommandHandler("analyze", analyze_cmd))
+    app.add_handler(CommandHandler("chart", chart_cmd))
+    app.add_handler(CommandHandler("info", info_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
     if MODE == "webhook":
         if not WEBHOOK_URL:
             raise RuntimeError("WEBHOOK_URL wajib di-set untuk mode webhook")
-        logger.info("Menjalankan bot dalam mode WEBHOOK di %s", WEBHOOK_URL)
+        logger.info("Menjalankan bot WEBHOOK di %s", WEBHOOK_URL)
         app.run_webhook(
-            listen="0.0.0.0",
-            port=PORT,
-            url_path=TOKEN,
-            webhook_url=f"{WEBHOOK_URL}/{TOKEN}",
+            listen="0.0.0.0", port=PORT,
+            url_path=TOKEN, webhook_url=f"{WEBHOOK_URL}/{TOKEN}",
         )
     else:
-        logger.info("Menjalankan bot dalam mode POLLING (lokal)")
+        logger.info("Menjalankan bot POLLING (lokal)")
         app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

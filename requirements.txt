@@ -6,6 +6,7 @@ pandas-ta==0.4.71b0
 mplfinance==0.12.10b0
 matplotlib==3.11.1
 numpy==2.2.6
+httpx==0.28.1
 
 black==26.5.1
 ruff==0.16.5
